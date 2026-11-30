@@ -159,34 +159,82 @@ function Get-AdapterRegistryPath($selectedAdapter) {
     return $null
 }
 
-function Wait-ForMacChange([string]$adapterName, [string]$expectedMac) {
-    for ($attemptNumber = 1; $attemptNumber -le 10; $attemptNumber++) {
+function Get-AdapterByGuid([string]$interfaceGuid) {
+    # InterfaceGuid stays the same even while a USB adapter re-enumerates
+    return Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.InterfaceGuid -eq $interfaceGuid } | Select-Object -First 1
+}
+
+function Wait-ForAdapter([string]$interfaceGuid, [int]$timeoutSeconds = 15) {
+    for ($elapsedSeconds = 0; $elapsedSeconds -lt $timeoutSeconds; $elapsedSeconds++) {
+        $foundAdapter = Get-AdapterByGuid $interfaceGuid
+        if ($foundAdapter) { return $foundAdapter }
         Start-Sleep -Seconds 1
-        $refreshedAdapter = Get-NetAdapter -Name $adapterName -ErrorAction SilentlyContinue
+    }
+    return $null
+}
+
+function Restart-AdapterSafely($selectedAdapter) {
+    $interfaceGuid  = $selectedAdapter.InterfaceGuid
+    $currentAdapter = Wait-ForAdapter $interfaceGuid
+    if (-not $currentAdapter) { return $false }
+
+    if ($currentAdapter.Status -ne 'Disabled') {
+        Disable-NetAdapter -Name $currentAdapter.Name -Confirm:$false -ErrorAction SilentlyContinue
+        Start-Sleep -Seconds 2
+    }
+
+    for ($attemptNumber = 1; $attemptNumber -le 5; $attemptNumber++) {
+        $currentAdapter = Wait-ForAdapter $interfaceGuid
+        if ($currentAdapter) {
+            Enable-NetAdapter -Name $currentAdapter.Name -Confirm:$false -ErrorAction SilentlyContinue
+            Start-Sleep -Seconds 2
+            $currentAdapter = Get-AdapterByGuid $interfaceGuid
+            if ($currentAdapter -and $currentAdapter.Status -ne 'Disabled') { return $true }
+        }
+        Start-Sleep -Seconds 2
+    }
+    return $false
+}
+
+function Wait-ForMacChange([string]$interfaceGuid, [string]$expectedMac) {
+    for ($attemptNumber = 1; $attemptNumber -le 15; $attemptNumber++) {
+        $refreshedAdapter = Get-AdapterByGuid $interfaceGuid
         if ($refreshedAdapter -and (($refreshedAdapter.MacAddress -replace '-', '') -eq $expectedMac)) { return $true }
+        Start-Sleep -Seconds 1
     }
     return $false
 }
 
 function Set-AdapterMac($selectedAdapter, [string]$normalizedMac) {
     Write-Host "Applying $(Format-MacForDisplay $normalizedMac) to '$($selectedAdapter.Name)'... (adapter will reconnect)" -ForegroundColor Yellow
+
+    $adapterRegistryPath = Get-AdapterRegistryPath $selectedAdapter
+    if (-not $adapterRegistryPath) {
+        Write-Host "Failed: could not locate the adapter's registry key." -ForegroundColor Red
+        return
+    }
+    if (-not (Test-Path (Join-Path $adapterRegistryPath 'Ndi\Params\NetworkAddress'))) {
+        Write-Host "Note: driver doesn't advertise 'Network Address' support. Trying anyway..." -ForegroundColor DarkGray
+    }
+
     try {
-        Set-NetAdapter -Name $selectedAdapter.Name -MacAddress $normalizedMac -Confirm:$false -ErrorAction Stop
+        Set-ItemProperty -Path $adapterRegistryPath -Name NetworkAddress -Value $normalizedMac -Type String -ErrorAction Stop
     } catch {
-        Write-Host "Failed: $($_.Exception.Message)" -ForegroundColor Red
-        Write-Host "This adapter's driver may not support changing the MAC ('Network Address' property)." -ForegroundColor DarkGray
+        Write-Host "Failed to write setting: $($_.Exception.Message)" -ForegroundColor Red
         return
     }
 
-    if (-not (Wait-ForMacChange $selectedAdapter.Name $normalizedMac)) {
-        Restart-NetAdapter -Name $selectedAdapter.Name -Confirm:$false -ErrorAction SilentlyContinue
-        if (-not (Wait-ForMacChange $selectedAdapter.Name $normalizedMac)) {
-            Write-Host "Setting was written, but the adapter is not reporting the new MAC." -ForegroundColor Red
-            Write-Host "Driver likely ignores it (common on Wi-Fi). Try a MAC with 2nd digit 2/6/A/E, or a reboot." -ForegroundColor DarkGray
-            return
-        }
+    if (-not (Restart-AdapterSafely $selectedAdapter)) {
+        Write-Host "Setting saved, but the adapter didn't come back up. Replug it or run option [1]/[2] again." -ForegroundColor Red
+        return
     }
-    Write-Host "Success. New MAC: $(Format-MacForDisplay $normalizedMac)" -ForegroundColor Green
+
+    if (Wait-ForMacChange $selectedAdapter.InterfaceGuid $normalizedMac) {
+        Write-Host "Success. New MAC: $(Format-MacForDisplay $normalizedMac)" -ForegroundColor Green
+    } else {
+        Write-Host "Setting was written, but the adapter is not reporting the new MAC." -ForegroundColor Red
+        Write-Host "Driver likely ignores it (common on Wi-Fi). Try a MAC with 2nd digit 2/6/A/E, or replug/reboot." -ForegroundColor DarkGray
+    }
 }
 
 function Restore-OriginalMac($selectedAdapter) {
@@ -202,9 +250,11 @@ function Restore-OriginalMac($selectedAdapter) {
     }
     Remove-ItemProperty -Path $adapterRegistryPath -Name NetworkAddress -ErrorAction SilentlyContinue
     Write-Host "Restarting adapter..." -ForegroundColor Yellow
-    Restart-NetAdapter -Name $selectedAdapter.Name -Confirm:$false
-    Start-Sleep -Seconds 4
-    $refreshedAdapter = Get-NetAdapter -Name $selectedAdapter.Name
+    if (-not (Restart-AdapterSafely $selectedAdapter)) {
+        Write-Host "Override removed, but the adapter didn't come back up. Replug it." -ForegroundColor Red
+        return
+    }
+    $refreshedAdapter = Get-AdapterByGuid $selectedAdapter.InterfaceGuid
     Write-Host "Restored. Hardware MAC: $($refreshedAdapter.MacAddress)" -ForegroundColor Green
 }
 
@@ -222,7 +272,8 @@ function Read-MenuNumber([string]$promptText, [int]$maximumValue) {
 
 function Show-AdapterMenu($selectedAdapter) {
     while ($true) {
-        $selectedAdapter = Get-NetAdapter -Name $selectedAdapter.Name
+        $refreshedAdapter = Wait-ForAdapter $selectedAdapter.InterfaceGuid 5
+        if ($refreshedAdapter) { $selectedAdapter = $refreshedAdapter }
         Write-Host ""
         Write-Host "=== $($selectedAdapter.Name) ===" -ForegroundColor Cyan
         Write-Host "  $($selectedAdapter.InterfaceDescription)"
